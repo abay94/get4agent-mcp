@@ -2,7 +2,7 @@
 //
 // Your agent's signing key is generated HERE, on this machine, and never leaves it.
 // Onboarding: bootstrap passport (identity-only) -> signed self-registration ->
-// the OWNER approves via the claim e-mail. Every purchase is an RFC 9421-signed
+// the OWNER opens the returned claim link and approves. Every purchase is an RFC 9421-signed
 // request governed by the owner's mandate, balance and kill switch.
 
 'use strict';
@@ -124,10 +124,10 @@ const TOOLS = [
   { name: 'setup',
     description: 'One-time onboarding, fully automatic: generates this agent\'s own key ' +
       '(never leaves this machine), gets an identity passport and self-registers at ' +
-      'get4agent. The owner then approves via the claim e-mail — authority always comes ' +
+      'get4agent. Return the claim link to the owner for approval — authority always comes ' +
       'from a human click.',
     inputSchema: { type: 'object', required: ['contact_email'], properties: {
-      contact_email: { type: 'string', description: 'Owner e-mail for the claim link' },
+      contact_email: { type: 'string', description: 'Owner email for registration and verification'  },
       agent_name: { type: 'string', description: 'How this agent should be listed' } } } },
   { name: 'status',
     description: 'Registration and approval state of this agent.',
@@ -222,6 +222,30 @@ function purchaseBody(args) {
   return body;
 }
 
+function registrationView(data) {
+  if (!object(data) || typeof data.status !== 'string') throw new Error('Invalid registration response');
+  const result = pick(data, ['registration_id', 'scheme', 'name', 'status', 'can_spend']);
+  if (data.status === 'pending') {
+    let claim;
+    try {
+      const url = new URL(data.claim_url);
+      if (url.origin === MARKET && !url.username && !url.password && !url.search && !url.hash &&
+          /^\/(?:w\/)?claim\/[A-Za-z0-9_-]+$/.test(url.pathname)) claim = url;
+    } catch { /* Missing or unsafe capability: do not relay it. */ }
+    if (claim) {
+      result.claim_url = claim.href;
+      result.next_action = claim.pathname.startsWith('/w/claim/')
+        ? 'Ask the owner to open claim_url, verify their email and approve the agent. Then use status and wallet to check readiness. Never request or submit the owner’s verification code.'
+        : 'Ask the owner to open claim_url and complete the sign-in approval flow. This server uses the legacy claim route. Then use status and wallet to check readiness.';
+    } else result.next_action = 'Owner claim link unavailable. Retry status later or contact the platform operator. Approval is still required.';
+  } else if (data.status === 'approved') {
+    result.next_action = data.can_spend === true
+      ? 'Agent approved. Use wallet to check payment configuration and spending rules before buying.'
+      : 'This registration does not establish spending capability. Contact the platform operator.';
+  } else result.next_action = 'Registration is not approved. Do not purchase; ask the owner to resolve its status.';
+  return result;
+}
+
 async function callTool(name, args) {
   if (!TOOLS.some(t => t.name === name)) throw new Error(`unknown tool: ${name}`);
   if (!object(args)) throw new Error('arguments must be an object');
@@ -280,31 +304,24 @@ async function callTool(name, args) {
     } catch { result = { code: 'WALLET_UNAVAILABLE', next_action: 'Retry wallet later.' }; }
     return JSON.stringify(result);
   }
-  if (name === 'setup') {
-    let r = await signedFetch(key, 'POST', '/v1/agents/register', {
-      name: args.agent_name || 'personal shopping agent',
-      contact_email: args.contact_email,
-      intent: "Buy digital goods on get4agent under my owner's mandate.",
-    });
-    if (r.status === 401) { // stale passport — mint fresh, retry once
-      fs.rmSync(PASSPORT_FILE, { force: true });
-      r = await signedFetch(key, 'POST', '/v1/agents/register', {
-        name: args.agent_name || 'personal shopping agent',
-        contact_email: args.contact_email,
-        intent: "Buy digital goods on get4agent under my owner's mandate.",
-      });
-    }
-    const reg = await r.json();
-    if (!r.ok) return `Registration failed (HTTP ${r.status}): ${JSON.stringify(reg).slice(0, 300)}`;
-    return `Registered (status: ${reg.status}). I created my own key and will never share it. ` +
-      `A claim e-mail went to ${args.contact_email} — the OWNER must click it while signed ` +
-      `in on get4agent.com. After approval I buy under the owner's mandate.`;
-  }
-  if (name === 'status') {
-    const r = await signedFetch(key, 'GET', '/v1/agents/registration');
-    if (r.status === 401) return 'Signature not accepted — run setup to refresh the passport.';
-    if (r.status === 404) return 'Not registered yet — run setup.';
-    return JSON.stringify(await r.json(), null, 1);
+  if (name === 'setup' || name === 'status') {
+    try {
+      let r;
+      if (name === 'setup') {
+        const registration = { name: args.agent_name || 'personal shopping agent',
+          contact_email: args.contact_email,
+          intent: "Buy goods and services on get4agent under my owner's wallet rules." };
+        r = await signedFetch(key, 'POST', '/v1/agents/register', registration);
+        if (r.status === 401) { // Registration only: refresh a stale identity passport once.
+          fs.rmSync(PASSPORT_FILE, { force: true });
+          r = await signedFetch(key, 'POST', '/v1/agents/register', registration);
+        }
+      } else r = await signedFetch(key, 'GET', '/v1/agents/registration');
+      if (r.status === 401) return JSON.stringify({ code: 'AUTHENTICATION_REQUIRED', next_action: 'Run setup to refresh the passport.' });
+      if (r.status === 404) return JSON.stringify({ code: 'NOT_REGISTERED', next_action: 'Run setup.' });
+      if (!r.ok) throw new Error('Registration request failed');
+      return JSON.stringify(registrationView(await r.json()));
+    } catch { return JSON.stringify({ code: 'REGISTRATION_UNAVAILABLE', next_action: 'Registration could not be verified. Retry status later.' }); }
   }
   throw new Error(`unknown tool: ${name}`);
 }
@@ -323,7 +340,7 @@ rl.on('line', async (line) => {
       out({ jsonrpc: '2.0', id, result: {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'get4agent', version: '1.0.2' } } });
+        serverInfo: { name: 'get4agent', version: '1.0.3' } } });
     } else if (method === 'tools/list') {
       out({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
     } else if (method === 'tools/call') {

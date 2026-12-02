@@ -244,7 +244,7 @@ test('a refused passport is replaced and the retry is signed with the new token'
   const c = connector({ refuseFirstRegister: true });
   try {
     const reply = await c.call('setup', { contact_email: 'owner@example.com' });
-    assert.match(reply.result.content[0].text, /^Registered \(status: pending\)/);
+    assert.equal(JSON.parse(reply.result.content[0].text).status, 'pending');
     const [first, second] = signed(c);
     assert.equal(first.headers['Signature-Key'], `sig=jwt;jwt="${TOKEN_1}"`);
     assert.equal(second.headers['Signature-Key'], `sig=jwt;jwt="${TOKEN_2}"`);
