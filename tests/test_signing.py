@@ -189,22 +189,31 @@ class PythonConnectorSigning(unittest.TestCase):
     def test_setup_status_and_buy_are_accepted_by_the_servers_verifier(self) -> None:
         self._run(self.buyer.setup, "owner@example.com", "shopper")
         self._run(self.buyer.status)
-        self._run(self.buyer.buy, LISTING, game_user_id="Айдар-5512")
+        self._run(self.buyer.buy, LISTING, input={"text": "Айдар-5512"}, idempotency_key="one")
         register, status, buy = self.requests
         self.assertEqual((register["method"], register["url"]),
                          ("POST", "https://get4agent.com/v1/agents/register"))
         self.assertEqual((status["method"], status["url"], status["body"]),
                          ("GET", "https://get4agent.com/v1/agents/registration", None))
-        self.assertEqual(buy["url"], f"https://get4agent.com/v1/call/{LISTING}")
+        self.assertEqual(buy["url"], "https://get4agent.com/v1/purchases")
         self._assert_verified(register, AAUTH_BODY)
         self._assert_verified(status, AAUTH_BASE)
         self._assert_verified(buy, AAUTH_BODY)
         self.assertEqual(json.loads(buy["body"]),
-                         {"agent_id": "mcp-buyer", "gameUserId": "Айдар-5512"})
+                         {"listing_id": LISTING, "input": {"text": "Айдар-5512"}, "idempotency_key": "one"})
         self.assertEqual(len(self.bootstraps), 1)  # one token, cached
 
+    def test_order_and_wallet_reads_are_accepted_by_the_servers_verifier(self) -> None:
+        self._run(self.buyer.order_status, LISTING)
+        self._run(self.buyer.wallet)
+        self.assertEqual([r["url"] for r in self.requests], [
+            f"https://get4agent.com/v1/purchases/{LISTING}", "https://get4agent.com/v1/wallet"])
+        for request in self.requests:
+            self.assertEqual(request["method"], "GET")
+            self._assert_verified(request, AAUTH_BASE)
+
     def test_the_signature_binds_the_body_and_the_path(self) -> None:
-        self._run(self.buyer.buy, LISTING, game_user_id="5512")
+        self._run(self.buyer.buy, LISTING, input={"text": "5512"})
         (buy,) = self.requests
         self._assert_verified(buy, AAUTH_BODY)
         swapped = verify(self.issuer.docs, "POST", buy["url"], buy["headers"],
@@ -233,17 +242,17 @@ class PythonConnectorSigning(unittest.TestCase):
         for listing_id in hostile:
             with self.subTest(listing_id=listing_id):
                 with self.assertRaisesRegex(ValueError, "listing_id must be a listing UUID"):
-                    self._run(self.buyer.buy, listing_id, game_user_id="5512")
+                    self._run(self.buyer.buy, listing_id, input={"text": "5512"})
                 self.assertEqual(self.requests, [])
                 self.assertEqual(self.bootstraps, [])
                 self.assertFalse(self.buyer.KEY_PATH.parent.exists(), "a key was created")
 
-    def test_buy_with_a_uuid_still_goes_to_the_call_route_only(self) -> None:
+    def test_buy_with_a_uuid_goes_to_the_purchase_route_only(self) -> None:
         for listing_id in (LISTING, LISTING.upper()):
             self.requests.clear()
             self._run(self.buyer.buy, listing_id)
             (buy,) = self.requests
-            self.assertEqual(buy["url"], f"https://get4agent.com/v1/call/{listing_id}")
+            self.assertEqual(buy["url"], "https://get4agent.com/v1/purchases")
             self._assert_verified(buy, AAUTH_BODY)
 
     def test_no_helper_signs_a_path_that_would_be_rewritten(self) -> None:
