@@ -133,7 +133,9 @@ class PythonConnectorSigning(unittest.TestCase):
             def tool(self): return lambda fn: fn
         sdk = types.ModuleType("mcp.server.mcpserver")
         sdk.MCPServer = Registration
-        with patch.dict(sys.modules, {"mcp.server.mcpserver": sdk}):
+        errors = types.ModuleType("mcp.server.mcpserver.exceptions")
+        errors.ToolError = type("ToolError", (Exception,), {})
+        with patch.dict(sys.modules, {"mcp.server.mcpserver": sdk, "mcp.server.mcpserver.exceptions": errors}):
             spec = importlib.util.spec_from_file_location("buyer_signing", ROOT / "agent.py")
             self.buyer = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.buyer)
@@ -241,7 +243,7 @@ class PythonConnectorSigning(unittest.TestCase):
         ]
         for listing_id in hostile:
             with self.subTest(listing_id=listing_id):
-                with self.assertRaisesRegex(ValueError, "listing_id must be a listing UUID"):
+                with self.assertRaisesRegex(self.buyer.ToolError, "listing_id must be a listing UUID"):
                     self._run(self.buyer.buy, listing_id, input={"text": "5512"})
                 self.assertEqual(self.requests, [])
                 self.assertEqual(self.bootstraps, [])

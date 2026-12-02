@@ -112,7 +112,7 @@ class PurchaseToolsTests(unittest.TestCase):
         invalid.append({'input': nested})
         with patch.object(self.buyer, '_post_signed') as post:
             for changes in invalid:
-                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                with self.subTest(changes=changes), self.assertRaises(self.buyer.ToolError):
                     self.buyer.buy(**dict({'listing_id': LISTING}, **changes))
         post.assert_not_called()
 
@@ -124,7 +124,7 @@ class PurchaseToolsTests(unittest.TestCase):
             get.assert_called_once_with('/v1/purchases/' + ORDER)
             get.reset_mock()
             for invalid in ('../wallet', ORDER+'?x=1', ORDER+'\n', '', 'x'*10000):
-                with self.assertRaises(ValueError): self.buyer.order_status(invalid)
+                with self.assertRaises(self.buyer.ToolError): self.buyer.order_status(invalid)
             get.assert_not_called()
 
     def test_wallet_uses_signed_read_and_limits_fields(self):
