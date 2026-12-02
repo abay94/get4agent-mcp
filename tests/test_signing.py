@@ -318,7 +318,7 @@ NODE_CASES = [
     {"tool": "setup", "arguments": {"contact_email": "owner@example.com",
                                     "agent_name": "shopper"}},
     {"tool": "status", "arguments": {}},
-    {"tool": "buy", "arguments": {"listing_id": LISTING, "game_user_id": "Айдар-5512"}},
+    {"tool": "buy", "arguments": {"listing_id": LISTING, "input": {"text": "Айдар-5512"}, "idempotency_key": "signature-test"}},
 ]
 
 
@@ -345,10 +345,25 @@ class DesktopConnectorSigning(unittest.TestCase):
             self.assertEqual(covered(request["headers"]), expect)
             self.assertNotIn("signature-agent", {k.lower() for k in request["headers"]})
         self.assertEqual(json.loads(buy["body"]),
-                         {"agent_id": "mcp-buyer", "gameUserId": "Айдар-5512"})
+                         {"listing_id": LISTING, "input": {"text": "Айдар-5512"}, "idempotency_key": "signature-test"})
         # and the verifier really reads the body: another body, same headers → refused
         swapped = verify(docs, "POST", buy["url"], buy["headers"], b'{"agent_id":"x"}')
         self.assertIsInstance(swapped, VerificationError)
+
+    def test_desktop_purchase_reads_use_signatures_accepted_by_the_server(self) -> None:
+        cases = [{"tool": "order_status", "arguments": {"order_id": LISTING}},
+                 {"tool": "wallet", "arguments": {}}]
+        out = run_node({"mode": "live", "iss": ISS, "cases": cases})
+        docs = issuer_docs(out["issuer_jwk"])
+        bootstrap, order, wallet = out["requests"]
+        self.assertTrue(bootstrap["url"].endswith("/v1/agents/bootstrap"))
+        for request, route in ((order, "/v1/purchases/" + LISTING), (wallet, "/v1/wallet")):
+            self.assertTrue(request["url"].endswith(route))
+            self.assertEqual(request["method"], "GET")
+            self.assertIsNone(request["body"])
+            outcome = verify(docs, "GET", request["url"], request["headers"], None)
+            self.assertIsInstance(outcome, VerifiedSignature)
+            self.assertEqual(covered(request["headers"]), AAUTH_BASE)
 
     def test_the_desktop_connector_equals_the_library_signer_byte_for_byte(self) -> None:
         """Same key, token, time and requests → the same headers as
