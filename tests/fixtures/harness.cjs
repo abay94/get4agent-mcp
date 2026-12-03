@@ -37,7 +37,8 @@ function installPassport(home, token) {
 
 // `respond(request)` → { status, json } for every outbound request; requests are recorded
 // as { url, method, headers, body } with `body` the exact string handed to fetch.
-function load({ home, respond, nowMs }) {
+// `fsImpl` (optional): the `node:fs` the connector sees, to simulate another process.
+function load({ home, respond, nowMs, fsImpl }) {
   let handler;
   const requests = [];
   const replies = [];
@@ -47,6 +48,7 @@ function load({ home, respond, nowMs }) {
         return { createInterface: () => ({ on: (_, fn) => { handler = fn; } }) };
       }
       if (name === 'node:os') return { ...os, homedir: () => home };
+      if (name === 'node:fs' && fsImpl) return fsImpl;
       return require(name);
     },
     process: { stdin: {}, stdout: { write: (s) => replies.push(JSON.parse(s)) } },

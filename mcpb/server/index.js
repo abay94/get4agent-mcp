@@ -196,7 +196,7 @@ function nextAction(data) {
   return phase + ' Use order_status; do not create another purchase.' + notice;
 }
 
-async function readPurchase(response) {
+async function readPurchase(response, reading = false) {
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     const candidate = error?.detail?.code;
@@ -204,7 +204,8 @@ async function readPurchase(response) {
       ? candidate : 'HTTP_ERROR';
     if (response.status === 401) return { code: code === 'HTTP_ERROR' ? 'AUTHENTICATION_REQUIRED' : code,
       http_status: 401, next_action: "The request was not accepted as this agent's. Use status, and run setup if it " +
-        'says so; then repeat this purchase with the same body and the same idempotency_key.' };
+        'says so; then ' + (reading ? 'read this order again.'
+          : 'repeat this purchase with the same body and the same idempotency_key.') };
     return { code, http_status: response.status, next_action: 'Request failed. This does not establish the payment outcome. ' +
       'Do not retry with a new key. Correct authentication or input as appropriate; use the same key only with the same purchase body.' };
   }
@@ -239,23 +240,31 @@ function purchaseBody(args) {
   return body;
 }
 
-function registrationView(data) {
-  if (!object(data) || typeof data.status !== 'string') throw new Error('Invalid registration response');
-  const result = pick(data, ['registration_id', 'scheme', 'name', 'status', 'can_spend']);
+// ownKey: the fingerprint of THIS agent's own key, from the key itself (not from the server):
+// the claim page shows the fingerprint of the agent being confirmed, and the owner compares the two.
+// The claim link is passed on only when the server's string IS exactly the claim page, character for
+// character (a URL parser would normalise away tabs, line breaks and case, and so hide text in them).
+const CLAIM_URL = /^https:\/\/get4agent\.com\/(?:w\/)?claim\/[A-Za-z0-9_-]+$/;
+const printable = (v, max) => typeof v === 'string' && v.length <= max && !/[\p{Cc}\p{Cf}]/u.test(v);
+
+function registrationView(data, ownKey) {
+  if (!object(data) || !['pending', 'approved', 'revoked'].includes(data.status)) throw new Error('Invalid registration response');
+  const result = { status: data.status };
+  for (const [field, max] of [['registration_id', 64], ['scheme', 32], ['name', 255]]) {
+    if (printable(data[field], max)) result[field] = data[field];
+  }
+  if (typeof data.can_spend === 'boolean') result.can_spend = data.can_spend;
+  if (typeof ownKey === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(ownKey)) result.key = ownKey;
   if (data.status === 'pending') {
-    let claim;
-    try {
-      const url = new URL(data.claim_url);
-      if (url.origin === MARKET && !url.username && !url.password && !url.search && !url.hash &&
-          /^\/(?:w\/)?claim\/[A-Za-z0-9_-]+$/.test(url.pathname)) claim = url;
-    } catch { /* Missing or unsafe capability: do not relay it. */ }
+    const claim = typeof data.claim_url === 'string' && CLAIM_URL.test(data.claim_url) ? new URL(data.claim_url) : null;
     // The same words as the Python connector (agent.py, _registration_view).
     if (claim) {
       result.claim_url = claim.href;
       result.next_action = claim.pathname.startsWith('/w/claim/')
-        ? 'Give claim_url to the owner as it is. The owner opens it, checks that the agent shown is this one and ' +
-          "confirms with a code e-mailed to them. Never request or submit the owner's verification code; do not " +
-          'open claim_url yourself and do not type its address. Then use status and wallet to check readiness.'
+        ? 'Give claim_url to the owner as it is and tell them your key fingerprint (key): the page shows the ' +
+          'fingerprint of the agent being confirmed, and the owner confirms only if it is this one, with a code ' +
+          "e-mailed to them. Never request or submit the owner's verification code; do not open claim_url yourself " +
+          'and do not type its address. Then use status and wallet to check readiness.'
         : 'Give claim_url to the owner as it is; the owner opens it and approves the agent after a sign-in on ' +
           'get4agent.com (older claim page). Do not open claim_url yourself. Then use status and wallet to check readiness.';
     } else result.next_action = 'Owner claim link unavailable. Approval is still required: run status again later, ' +
@@ -277,7 +286,7 @@ async function apiCode(response) {
 }
 
 // setup and status alike: what the server said, in the agent's terms (agent.py, _registration_answer).
-async function registrationAnswer(r) {
+async function registrationAnswer(r, ownKey) {
   if (r.status === 401) return { code: 'AUTHENTICATION_REQUIRED', next_action: 'Run setup to refresh the passport.' };
   if (r.status === 404) return { code: 'NOT_REGISTERED', next_action: 'Run setup.' };
   if (r.status >= 400 && r.status < 500 && r.status !== 429) {
@@ -286,7 +295,7 @@ async function registrationAnswer(r) {
       next_action: `Registration was refused (${code}). Do not repeat it automatically; tell the owner this code.` };
   }
   if (!r.ok) return UNAVAILABLE;
-  try { return registrationView(await r.json()); } catch { return UNAVAILABLE; }
+  try { return registrationView(await r.json(), ownKey); } catch { return UNAVAILABLE; }
 }
 
 async function callTool(name, args) {
@@ -328,7 +337,7 @@ async function callTool(name, args) {
   if (name === 'order_status') {
     let result;
     try {
-      result = await readPurchase(await signedFetch(key, 'GET', '/v1/purchases/' + encodeURIComponent(orderId)));
+      result = await readPurchase(await signedFetch(key, 'GET', '/v1/purchases/' + encodeURIComponent(orderId)), true);
       if ('status' in result && result.order_id !== orderId) throw new Error('Mismatched order');
     } catch { result = { code: 'STATUS_UNAVAILABLE', next_action: 'Retry order_status later. Do not create a new purchase.' }; }
     return JSON.stringify(result);
@@ -368,7 +377,7 @@ async function callTool(name, args) {
           r = await signedFetch(key, 'POST', '/v1/agents/register', registration);
         }
       } else r = await signedFetch(key, 'GET', '/v1/agents/registration');
-      return JSON.stringify(await registrationAnswer(r));
+      return JSON.stringify(await registrationAnswer(r, key.keyid));
     } catch { return JSON.stringify(UNAVAILABLE); }
   }
   throw new Error(`unknown tool: ${name}`);

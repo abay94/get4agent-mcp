@@ -21,7 +21,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -55,6 +55,12 @@ def _write_private(path: Path, text: str) -> bool:
 
 def _signer():
     from regent_httpsig.sign import EgressSigner
+    # The key's directory is the user's alone, also when an earlier version made it wider.
+    KEY_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(KEY_PATH.parent, 0o700)
+    except OSError:
+        pass  # not ours to change: the files in it are still created 0600
     if not KEY_PATH.exists():
         seed = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
         _write_private(KEY_PATH, seed)
@@ -72,7 +78,9 @@ def _bootstrap_token(signer) -> str:
     r = httpx.post(f"{MARKET}/v1/agents/bootstrap",
                    json={"jwk": signer.public_jwk}, timeout=30.0)
     r.raise_for_status()
-    token = r.json()["agent_token"]
+    token = r.json().get("agent_token") if isinstance(r.json(), dict) else None
+    if not isinstance(token, str) or not token:
+        raise ValueError("bootstrap answered without a token")
     # Useless without the private key (every request proves possession), but it is
     # this agent's identity token: same private-from-the-start rule as the seed.
     if not _write_private(PASSPORT_PATH, token):
@@ -125,7 +133,6 @@ def _get_signed(path: str) -> httpx.Response:
 
 
 _CODE = re.compile(r"[A-Z][A-Z0-9_]{0,79}")
-_CLAIM_PATH = re.compile(r"/(?:w/)?claim/[A-Za-z0-9_-]+")
 
 
 def _api_code(r: httpx.Response) -> str | None:
@@ -139,29 +146,37 @@ def _api_code(r: httpx.Response) -> str | None:
     return code if isinstance(code, str) and _CODE.fullmatch(code) else None
 
 
+_CLAIM_URL = re.compile(re.escape(MARKET) + r"/(?:w/)?claim/[A-Za-z0-9_-]+")
+
+
 def _claim_page(value: object) -> str | None:
-    """The owner's claim link, only when it is the marketplace's own claim page: same
-    origin, no user info, query or fragment, path /w/claim/<token> (or the older
-    /claim/<token>). Anything else is not passed on."""
-    if not isinstance(value, str):
-        return None
-    try:
-        url = urlsplit(value)
-    except ValueError:
-        return None
-    if (f"{url.scheme}://{url.netloc}" != MARKET or url.query or url.fragment
-            or not _CLAIM_PATH.fullmatch(url.path)):
+    """The owner's claim link, only when the server's string IS exactly the marketplace's
+    own claim page, https://get4agent.com/w/claim/<token> (or the older /claim/<token>),
+    character for character: no other origin, port, case, user info, query, fragment,
+    whitespace or control character. The string is matched as it came (a URL parser
+    would drop tabs and line breaks and so pass on text hidden in them)."""
+    if not isinstance(value, str) or not _CLAIM_URL.fullmatch(value):
         return None
     return value
 
 
-def _registration_view(data: object) -> dict:
+def _registration_view(data: object, own_key: object = None) -> dict:
     """What the agent is told about its registration. Only what the server said: not
-    whether an e-mail went out (the server does not say), not the server's own free text."""
-    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+    whether an e-mail went out (the server does not say), not the server's own free text.
+    ``key``: the fingerprint of THIS agent's own key, from the key itself (not from the
+    server): the claim page shows the fingerprint of the agent being confirmed, and the
+    owner compares the two."""
+    if not isinstance(data, dict) or data.get("status") not in ("pending", "approved", "revoked"):
         raise ValueError("Invalid registration response")
-    result = {k: data[k] for k in ("registration_id", "scheme", "name", "status", "can_spend")
-              if k in data}
+    result: dict = {"status": data["status"]}
+    for field, limit in (("registration_id", 64), ("scheme", 32), ("name", 255)):
+        value = data.get(field)
+        if isinstance(value, str) and len(value) <= limit and value.isprintable():
+            result[field] = value
+    if isinstance(data.get("can_spend"), bool):
+        result["can_spend"] = data["can_spend"]
+    if isinstance(own_key, str) and re.fullmatch(r"[A-Za-z0-9_-]{16,128}", own_key):
+        result["key"] = own_key
     if data["status"] == "pending":
         claim = _claim_page(data.get("claim_url"))
         if claim is None:
@@ -169,13 +184,14 @@ def _registration_view(data: object) -> dict:
                                      "run status again later, and tell the owner if it stays so.")
         else:
             result["claim_url"] = claim
-            if urlsplit(claim).path.startswith("/w/claim/"):
+            if claim.startswith(MARKET + "/w/claim/"):
                 result["next_action"] = (
-                    "Give claim_url to the owner as it is. The owner opens it, checks that the "
-                    "agent shown is this one and confirms with a code e-mailed to them. Never "
-                    "request or submit the owner's verification code; do not open claim_url "
-                    "yourself and do not type its address. Then use status and wallet to check "
-                    "readiness.")
+                    "Give claim_url to the owner as it is and tell them your key fingerprint "
+                    "(key): the page shows the fingerprint of the agent being confirmed, and "
+                    "the owner confirms only if it is this one, with a code e-mailed to them. "
+                    "Never request or submit the owner's verification code; do not open "
+                    "claim_url yourself and do not type its address. Then use status and wallet "
+                    "to check readiness.")
             else:
                 result["next_action"] = (
                     "Give claim_url to the owner as it is; the owner opens it and approves the "
@@ -193,7 +209,7 @@ def _registration_view(data: object) -> dict:
     return result
 
 
-def _registration_answer(r: httpx.Response) -> str:
+def _registration_answer(r: httpx.Response, own_key: object = None) -> str:
     if r.status_code == 401:
         result = {"code": "AUTHENTICATION_REQUIRED",
                   "next_action": "Run setup to refresh the passport."}
@@ -209,7 +225,7 @@ def _registration_answer(r: httpx.Response) -> str:
                   "next_action": "Registration could not be verified. Run status later."}
     else:
         try:
-            result = _registration_view(r.json())
+            result = _registration_view(r.json(), own_key)
         except ValueError:
             result = {"code": "REGISTRATION_UNAVAILABLE",
                       "next_action": "Registration could not be verified. Run status later."}
@@ -223,7 +239,7 @@ def setup(contact_email: str, agent_name: str = "personal shopping agent") -> st
     self-registers at get4agent. Returns claim_url for the OWNER: give it to them as it
     is and never open it yourself; the owner confirms with a code e-mailed to them —
     authority always comes from a human, never from a key."""
-    _signer()
+    signer = _signer()
     registration = {
         "name": agent_name, "contact_email": contact_email,
         "intent": "Buy goods and services on get4agent under my owner's wallet rules.",
@@ -234,10 +250,10 @@ def setup(contact_email: str, agent_name: str = "personal shopping agent") -> st
             # Stale/expired bootstrap passport — mint a fresh one and retry once.
             PASSPORT_PATH.unlink(missing_ok=True)
             r = _post_signed("/v1/agents/register", registration)
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
         return json.dumps({"code": "REGISTRATION_UNAVAILABLE",
                            "next_action": "Registration could not be verified. Run status later."})
-    return _registration_answer(r)
+    return _registration_answer(r, getattr(signer, "keyid", None))
 
 
 @mcp.tool()
@@ -245,11 +261,12 @@ def status() -> str:
     """Registration + approval state of this agent, with claim_url while the owner has
     not approved it yet, and what to do next."""
     try:
+        own_key = getattr(_signer(), "keyid", None)
         r = _get_signed("/v1/agents/registration")
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
         return json.dumps({"code": "REGISTRATION_UNAVAILABLE",
                            "next_action": "Registration could not be verified. Run status later."})
-    return _registration_answer(r)
+    return _registration_answer(r, own_key)
 
 
 @mcp.tool()
@@ -346,7 +363,7 @@ def _next_action(data: dict) -> str:
     return phase + " Use order_status; do not create another purchase." + notified
 
 
-def _read_purchase(r: httpx.Response) -> dict:
+def _read_purchase(r: httpx.Response, *, reading: bool = False) -> dict:
     if not 200 <= r.status_code < 300:
         code = "HTTP_ERROR"
         try:
@@ -358,11 +375,12 @@ def _read_purchase(r: httpx.Response) -> dict:
         except ValueError:
             pass
         if r.status_code == 401:
+            then = ("read this order again." if reading else
+                    "repeat this purchase with the same body and the same idempotency_key.")
             return {"code": code if code != "HTTP_ERROR" else "AUTHENTICATION_REQUIRED",
                     "http_status": 401,
                     "next_action": "The request was not accepted as this agent's. Use status, "
-                                   "and run setup if it says so; then repeat this purchase with "
-                                   "the same body and the same idempotency_key."}
+                                   "and run setup if it says so; then " + then}
         return {"code": code, "http_status": r.status_code,
                 "next_action": "Request failed. This does not establish the payment outcome. "
                                "Do not retry with a new key. Correct authentication or input "
@@ -441,7 +459,8 @@ def order_status(order_id: str) -> str:
     Owner-only action links are never returned to this external agent."""
     order_id = _uuid(order_id, "order_id")
     try:
-        result = _read_purchase(_get_signed("/v1/purchases/" + quote(order_id, safe="")))
+        result = _read_purchase(_get_signed("/v1/purchases/" + quote(order_id, safe="")),
+                                reading=True)
         if "status" in result and result.get("order_id") != order_id:
             raise ValueError("Mismatched order")
     except (httpx.HTTPError, ValueError):
