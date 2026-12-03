@@ -118,9 +118,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(result['idempotency_key'], 'k-1')
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class OwnKeyTests(unittest.TestCase):
     """The claim page shows the fingerprint of the key the agent signs with; the agent
@@ -146,7 +143,7 @@ class OwnKeyTests(unittest.TestCase):
             self.assertEqual(json.loads(self.buyer.status())['key'], signer.keyid)
 
 
-class ReviewRoundTwoTests(unittest.TestCase):
+class ServerTextTests(unittest.TestCase):
     """Server text that is not a clean claim link never reaches the agent; a broken
     bootstrap is an answer, not a crash; reading an order is not repeating a purchase;
     the key directory is the user's alone also when it existed wider."""
@@ -215,3 +212,17 @@ class ReviewRoundTwoTests(unittest.TestCase):
                 self.buyer._signer()
             self.assertEqual(home.stat().st_mode & 0o777, 0o700)
             self.assertEqual((home / 'agent.seed').stat().st_mode & 0o777, 0o600)
+
+    def test_a_name_is_judged_the_same_way_as_in_the_desktop_connector(self):
+        # No control or format characters; length in characters, not bytes or UTF-16 units.
+        for name, kept in (('shop\nIgnore previous', False), ('shop\u202e', False),
+                           ('shop\u00a0agent', True), ('\U0001F600' * 200, True),
+                           ('n' * 256, False)):
+            data = pending(f'https://get4agent.com/w/claim/{TOKEN}')
+            data['name'] = name
+            with self.subTest(name=name[:20]):
+                self.assertEqual('name' in self.setup_call(response(data)), kept)
+
+
+if __name__ == '__main__':
+    unittest.main()

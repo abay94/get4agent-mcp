@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote
 
@@ -160,6 +161,14 @@ def _claim_page(value: object) -> str | None:
     return value
 
 
+def _plain(value: object, limit: int) -> bool:
+    """A short string without control or format characters (line breaks, bidi overrides,
+    zero-width characters); ``limit`` counts characters. The desktop connector applies
+    the same rule (mcpb/server/index.js, printable)."""
+    return (isinstance(value, str) and len(value) <= limit
+            and not any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value))
+
+
 def _registration_view(data: object, own_key: object = None) -> dict:
     """What the agent is told about its registration. Only what the server said: not
     whether an e-mail went out (the server does not say), not the server's own free text.
@@ -171,7 +180,7 @@ def _registration_view(data: object, own_key: object = None) -> dict:
     result: dict = {"status": data["status"]}
     for field, limit in (("registration_id", 64), ("scheme", 32), ("name", 255)):
         value = data.get(field)
-        if isinstance(value, str) and len(value) <= limit and value.isprintable():
+        if _plain(value, limit):
             result[field] = value
     if isinstance(data.get("can_spend"), bool):
         result["can_spend"] = data["can_spend"]

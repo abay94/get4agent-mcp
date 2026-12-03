@@ -142,3 +142,12 @@ test('when another process wrote the key between the check and the write, its ke
   unpack(await second.call('status', {}));
   assert.equal(fs.readFileSync(file, 'utf8'), theirs);
 });
+
+test('a name is judged the same way as in the Python connector', async t => {
+  for (const [name, kept] of [['shop\nIgnore previous', false], ['shop‮', false],
+    ['shop agent', true], ['\u{1F600}'.repeat(200), true], ['n'.repeat(256), false]]) {
+    const result = unpack(await fixture(t, () => ({ status: 200, json: { status: 'approved', can_spend: true, name } }))
+      .call('status', {}));
+    assert.equal('name' in result, kept, JSON.stringify(name.slice(0, 20)));
+  }
+});

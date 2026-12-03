@@ -245,7 +245,9 @@ function purchaseBody(args) {
 // The claim link is passed on only when the server's string IS exactly the claim page, character for
 // character (a URL parser would normalise away tabs, line breaks and case, and so hide text in them).
 const CLAIM_URL = /^https:\/\/get4agent\.com\/(?:w\/)?claim\/[A-Za-z0-9_-]+$/;
-const printable = (v, max) => typeof v === 'string' && v.length <= max && !/[\p{Cc}\p{Cf}]/u.test(v);
+// A short string without control or format characters; max counts characters (code points), as in
+// agent.py (_plain).
+const printable = (v, max) => typeof v === 'string' && [...v].length <= max && !/[\p{Cc}\p{Cf}]/u.test(v);
 
 function registrationView(data, ownKey) {
   if (!object(data) || !['pending', 'approved', 'revoked'].includes(data.status)) throw new Error('Invalid registration response');
