@@ -6,10 +6,11 @@
 
 Runs as a local stdio MCP server (Claude Desktop / any MCP host). On first setup it
 generates a signing key on THIS machine (the key never leaves it), self-registers the
-agent at get4agent.com over an RFC 9421-signed request, and the OWNER approves it by
-clicking the claim link e-mailed to them — authority is granted by a human, never by
-a key. After approval every purchase is a signed request governed by the owner's
-wallet rules, balance and kill switch. Regent is checked when connected.
+agent at get4agent.com over an RFC 9421-signed request, and the OWNER approves it on
+the claim page this connector hands over, with a code e-mailed to them — authority is
+granted by a human, never by a key. After approval every purchase is a signed request
+governed by the owner's wallet rules, balance and kill switch. Regent is checked when
+connected.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -65,7 +66,7 @@ def _bootstrap_token(signer) -> str:
     """Identity-only passport for this key — minted once, cached, auto-renewed.
     The private key NEVER leaves this machine; the platform only sees the public
     half and attests "this key is this key" (zero authority until the owner
-    approves the claim e-mail)."""
+    approves the agent on the claim page)."""
     if PASSPORT_PATH.exists():
         return PASSPORT_PATH.read_text().strip()
     r = httpx.post(f"{MARKET}/v1/agents/bootstrap",
@@ -123,40 +124,132 @@ def _get_signed(path: str) -> httpx.Response:
     return httpx.get(url, headers=_signed_headers(signer, "GET", url), timeout=30.0)
 
 
+_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,79}")
+_CLAIM_PATH = re.compile(r"/(?:w/)?claim/[A-Za-z0-9_-]+")
+
+
+def _api_code(r: httpx.Response) -> str | None:
+    """The server's error code ({"detail": {"code"}}) when it is one; never its message."""
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    code = detail.get("code") if isinstance(detail, dict) else None
+    return code if isinstance(code, str) and _CODE.fullmatch(code) else None
+
+
+def _claim_page(value: object) -> str | None:
+    """The owner's claim link, only when it is the marketplace's own claim page: same
+    origin, no user info, query or fragment, path /w/claim/<token> (or the older
+    /claim/<token>). Anything else is not passed on."""
+    if not isinstance(value, str):
+        return None
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return None
+    if (f"{url.scheme}://{url.netloc}" != MARKET or url.query or url.fragment
+            or not _CLAIM_PATH.fullmatch(url.path)):
+        return None
+    return value
+
+
+def _registration_view(data: object) -> dict:
+    """What the agent is told about its registration. Only what the server said: not
+    whether an e-mail went out (the server does not say), not the server's own free text."""
+    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+        raise ValueError("Invalid registration response")
+    result = {k: data[k] for k in ("registration_id", "scheme", "name", "status", "can_spend")
+              if k in data}
+    if data["status"] == "pending":
+        claim = _claim_page(data.get("claim_url"))
+        if claim is None:
+            result["next_action"] = ("Owner claim link unavailable. Approval is still required: "
+                                     "run status again later, and tell the owner if it stays so.")
+        else:
+            result["claim_url"] = claim
+            if urlsplit(claim).path.startswith("/w/claim/"):
+                result["next_action"] = (
+                    "Give claim_url to the owner as it is. The owner opens it, checks that the "
+                    "agent shown is this one and confirms with a code e-mailed to them. Never "
+                    "request or submit the owner's verification code; do not open claim_url "
+                    "yourself and do not type its address. Then use status and wallet to check "
+                    "readiness.")
+            else:
+                result["next_action"] = (
+                    "Give claim_url to the owner as it is; the owner opens it and approves the "
+                    "agent on get4agent.com (older claim page). Do not open claim_url yourself. "
+                    "Then use status and wallet to check readiness.")
+    elif data["status"] == "approved":
+        result["next_action"] = (
+            "Agent approved. Use wallet to check payment configuration and spending rules "
+            "before buying." if data.get("can_spend") is True else
+            "This registration does not establish spending capability. Do not purchase; "
+            "tell the owner.")
+    else:
+        result["next_action"] = ("Registration is not approved. Do not purchase; ask the owner "
+                                 "to resolve its status.")
+    return result
+
+
+def _registration_answer(r: httpx.Response) -> str:
+    if r.status_code == 401:
+        result = {"code": "AUTHENTICATION_REQUIRED",
+                  "next_action": "Run setup to refresh the passport."}
+    elif r.status_code == 404:
+        result = {"code": "NOT_REGISTERED", "next_action": "Run setup."}
+    elif 400 <= r.status_code < 500 and r.status_code != 429:
+        code = _api_code(r) or "REGISTRATION_REFUSED"
+        result = {"code": code, "http_status": r.status_code,
+                  "next_action": (f"Registration was refused ({code}). Do not repeat it "
+                                  "automatically; tell the owner this code.")}
+    elif not 200 <= r.status_code < 300:
+        result = {"code": "REGISTRATION_UNAVAILABLE",
+                  "next_action": "Registration could not be verified. Run status later."}
+    else:
+        try:
+            result = _registration_view(r.json())
+        except ValueError:
+            result = {"code": "REGISTRATION_UNAVAILABLE",
+                      "next_action": "Registration could not be verified. Run status later."}
+    return json.dumps(result, ensure_ascii=False)
+
+
 @mcp.tool()
 def setup(contact_email: str, agent_name: str = "personal shopping agent") -> str:
     """One-time onboarding, fully automatic: generates this agent's own key (it
     never leaves this machine), gets an identity-only bootstrap passport, and
-    self-registers at get4agent. The owner then approves via the claim e-mail —
-    authority always comes from a human click, never from a key."""
-    signer = _signer()
-    r = _post_signed("/v1/agents/register", {
+    self-registers at get4agent. Returns claim_url for the OWNER: give it to them as it
+    is and never open it yourself; the owner confirms with a code e-mailed to them —
+    authority always comes from a human, never from a key."""
+    _signer()
+    registration = {
         "name": agent_name, "contact_email": contact_email,
-        "intent": "Buy digital goods on get4agent under my owner's mandate.",
-    })
-    if r.status_code == 401:
-        # Stale/expired bootstrap passport — mint a fresh one and retry once.
-        PASSPORT_PATH.unlink(missing_ok=True)
-        r = _post_signed("/v1/agents/register", {
-            "name": agent_name, "contact_email": contact_email,
-            "intent": "Buy digital goods on get4agent under my owner's mandate.",
-        })
-    r.raise_for_status()
-    reg = r.json()
-    return (f"Registered (status: {reg.get('status')}). A claim e-mail was sent to "
-            f"{contact_email} — the OWNER must click it while signed in on get4agent.com. "
-            "After approval, purchases run under the owner's mandate.")
+        "intent": "Buy goods and services on get4agent under my owner's wallet rules.",
+    }
+    try:
+        r = _post_signed("/v1/agents/register", registration)
+        if r.status_code == 401:
+            # Stale/expired bootstrap passport — mint a fresh one and retry once.
+            PASSPORT_PATH.unlink(missing_ok=True)
+            r = _post_signed("/v1/agents/register", registration)
+    except httpx.HTTPError:
+        return json.dumps({"code": "REGISTRATION_UNAVAILABLE",
+                           "next_action": "Registration could not be verified. Run status later."})
+    return _registration_answer(r)
 
 
 @mcp.tool()
 def status() -> str:
-    """Registration + approval state of this agent."""
-    r = _get_signed("/v1/agents/registration")
-    if r.status_code == 401:
-        return "Signature not accepted — run setup to refresh the passport."
-    if r.status_code == 404:
-        return "Not registered yet — run setup."
-    return json.dumps(r.json(), ensure_ascii=False, indent=1)
+    """Registration + approval state of this agent, with claim_url while the owner has
+    not approved it yet, and what to do next."""
+    try:
+        r = _get_signed("/v1/agents/registration")
+    except httpx.HTTPError:
+        return json.dumps({"code": "REGISTRATION_UNAVAILABLE",
+                           "next_action": "Registration could not be verified. Run status later."})
+    return _registration_answer(r)
 
 
 @mcp.tool()
@@ -264,6 +357,12 @@ def _read_purchase(r: httpx.Response) -> dict:
                 code = candidate
         except ValueError:
             pass
+        if r.status_code == 401:
+            return {"code": code if code != "HTTP_ERROR" else "AUTHENTICATION_REQUIRED",
+                    "http_status": 401,
+                    "next_action": "The request was not accepted as this agent's. Use status, "
+                                   "and run setup if it says so; then repeat this purchase with "
+                                   "the same body and the same idempotency_key."}
         return {"code": code, "http_status": r.status_code,
                 "next_action": "Request failed. This does not establish the payment outcome. "
                                "Do not retry with a new key. Correct authentication or input "
@@ -357,6 +456,16 @@ def wallet() -> str:
     A read never sends a setup link and does not grant spending authority."""
     try:
         r = _get_signed("/v1/wallet")
+        if r.status_code == 401:
+            return json.dumps({
+                "code": "AUTHENTICATION_REQUIRED",
+                "next_action": "The request was not accepted as this agent's. Use status, and "
+                               "run setup if it says so; repeating this call will not help."})
+        if 400 <= r.status_code < 500 and r.status_code != 429:
+            return json.dumps({
+                "code": _api_code(r) or "WALLET_NOT_READABLE", "http_status": r.status_code,
+                "next_action": "This agent cannot read the wallet yet. Use status: the owner "
+                               "may still have to approve the agent or set up the wallet."})
         r.raise_for_status()
         data = r.json()
         if not isinstance(data, dict):

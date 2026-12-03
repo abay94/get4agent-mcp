@@ -299,7 +299,7 @@ class PythonConnectorSigning(unittest.TestCase):
     def test_a_refused_passport_is_replaced_and_the_retry_verifies(self) -> None:
         self.refuse_next = 1
         text = self._run(self.buyer.setup, "owner@example.com")
-        self.assertTrue(text.startswith("Registered (status: pending)"), text)
+        self.assertEqual(json.loads(text)["status"], "pending", text)
         first, second = self.requests
         self.assertNotEqual(first["headers"]["Signature-Key"], second["headers"]["Signature-Key"])
         self._assert_verified(second, AAUTH_BODY)
