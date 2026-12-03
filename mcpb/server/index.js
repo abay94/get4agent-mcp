@@ -20,11 +20,24 @@ const PASSPORT_FILE = path.join(DIR, 'passport-node.jwt');
 // ── key material ─────────────────────────────────────────────────────────────
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
 
+// The directory holding the key is the user's alone (0700), also when an earlier
+// version created it wider; files in it are created 0600 and never overwritten
+// ('wx': when another process wrote the file first, that one is used).
+function privateDir() {
+  fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(DIR, 0o700); } catch { /* not ours to change: the files stay 0600 */ }
+}
+function writePrivate(file, text) {
+  privateDir();
+  try { fs.writeFileSync(file, text, { mode: 0o600, flag: 'wx' }); }
+  catch (e) { if (e.code !== 'EEXIST') throw e; }
+}
+
 function loadKey() {
+  privateDir();
   if (!fs.existsSync(KEY_FILE)) {
-    fs.mkdirSync(DIR, { recursive: true });
     const { privateKey } = crypto.generateKeyPairSync('ed25519');
-    fs.writeFileSync(KEY_FILE, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+    writePrivate(KEY_FILE, privateKey.export({ type: 'pkcs8', format: 'pem' }));
   }
   const priv = crypto.createPrivateKey(fs.readFileSync(KEY_FILE));
   const pubRaw = crypto.createPublicKey(priv).export({ type: 'spki', format: 'der' }).subarray(-32);
@@ -43,8 +56,9 @@ async function passport(key) {
   });
   if (!r.ok) throw new Error(`bootstrap failed: HTTP ${r.status}`);
   const token = (await r.json()).agent_token;
-  fs.writeFileSync(PASSPORT_FILE, token, { mode: 0o600 });
-  return token;
+  if (typeof token !== 'string' || !token) throw new Error('bootstrap failed: no token');
+  writePrivate(PASSPORT_FILE, token);
+  return fs.readFileSync(PASSPORT_FILE, 'utf8').trim();
 }
 
 // ── RFC 9421 signing, the AAuth way (draft-hardt-oauth-aauth-protocol-11 §11.3.3) ──
@@ -188,6 +202,9 @@ async function readPurchase(response) {
     const candidate = error?.detail?.code;
     const code = typeof candidate === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(candidate) && !candidate.includes('\n')
       ? candidate : 'HTTP_ERROR';
+    if (response.status === 401) return { code: code === 'HTTP_ERROR' ? 'AUTHENTICATION_REQUIRED' : code,
+      http_status: 401, next_action: "The request was not accepted as this agent's. Use status, and run setup if it " +
+        'says so; then repeat this purchase with the same body and the same idempotency_key.' };
     return { code, http_status: response.status, next_action: 'Request failed. This does not establish the payment outcome. ' +
       'Do not retry with a new key. Correct authentication or input as appropriate; use the same key only with the same purchase body.' };
   }
@@ -232,18 +249,44 @@ function registrationView(data) {
       if (url.origin === MARKET && !url.username && !url.password && !url.search && !url.hash &&
           /^\/(?:w\/)?claim\/[A-Za-z0-9_-]+$/.test(url.pathname)) claim = url;
     } catch { /* Missing or unsafe capability: do not relay it. */ }
+    // The same words as the Python connector (agent.py, _registration_view).
     if (claim) {
       result.claim_url = claim.href;
       result.next_action = claim.pathname.startsWith('/w/claim/')
-        ? 'Ask the owner to open claim_url, verify their email and approve the agent. Then use status and wallet to check readiness. Never request or submit the owner’s verification code.'
-        : 'Ask the owner to open claim_url and complete the sign-in approval flow. This server uses the legacy claim route. Then use status and wallet to check readiness.';
-    } else result.next_action = 'Owner claim link unavailable. Retry status later or contact the platform operator. Approval is still required.';
+        ? 'Give claim_url to the owner as it is. The owner opens it, checks that the agent shown is this one and ' +
+          "confirms with a code e-mailed to them. Never request or submit the owner's verification code; do not " +
+          'open claim_url yourself and do not type its address. Then use status and wallet to check readiness.'
+        : 'Give claim_url to the owner as it is; the owner opens it and approves the agent after a sign-in on ' +
+          'get4agent.com (older claim page). Do not open claim_url yourself. Then use status and wallet to check readiness.';
+    } else result.next_action = 'Owner claim link unavailable. Approval is still required: run status again later, ' +
+      'and tell the owner if it stays so.';
   } else if (data.status === 'approved') {
     result.next_action = data.can_spend === true
       ? 'Agent approved. Use wallet to check payment configuration and spending rules before buying.'
-      : 'This registration does not establish spending capability. Contact the platform operator.';
+      : 'This registration does not establish spending capability. Do not purchase; tell the owner.';
   } else result.next_action = 'Registration is not approved. Do not purchase; ask the owner to resolve its status.';
   return result;
+}
+
+const UNAVAILABLE = { code: 'REGISTRATION_UNAVAILABLE', next_action: 'Registration could not be verified. Run status later.' };
+
+async function apiCode(response) {
+  const body = await response.json().catch(() => null);
+  const code = body?.detail?.code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(code) ? code : null;
+}
+
+// setup and status alike: what the server said, in the agent's terms (agent.py, _registration_answer).
+async function registrationAnswer(r) {
+  if (r.status === 401) return { code: 'AUTHENTICATION_REQUIRED', next_action: 'Run setup to refresh the passport.' };
+  if (r.status === 404) return { code: 'NOT_REGISTERED', next_action: 'Run setup.' };
+  if (r.status >= 400 && r.status < 500 && r.status !== 429) {
+    const code = (await apiCode(r)) || 'REGISTRATION_REFUSED';
+    return { code, http_status: r.status,
+      next_action: `Registration was refused (${code}). Do not repeat it automatically; tell the owner this code.` };
+  }
+  if (!r.ok) return UNAVAILABLE;
+  try { return registrationView(await r.json()); } catch { return UNAVAILABLE; }
 }
 
 async function callTool(name, args) {
@@ -294,6 +337,14 @@ async function callTool(name, args) {
     let result;
     try {
       const response = await signedFetch(key, 'GET', '/v1/wallet');
+      if (response.status === 401) return JSON.stringify({ code: 'AUTHENTICATION_REQUIRED',
+        next_action: "The request was not accepted as this agent's. Use status, and run setup if it says so; " +
+          'repeating this call will not help.' });
+      if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+        return JSON.stringify({ code: (await apiCode(response)) || 'WALLET_NOT_READABLE', http_status: response.status,
+          next_action: 'This agent cannot read the wallet yet. Use status: the owner may still have to approve the ' +
+            'agent or set up the wallet.' });
+      }
       if (!response.ok) throw new Error('Wallet request failed');
       const data = await response.json();
       if (!object(data) || (data.rules != null && !object(data.rules)) ||
@@ -317,11 +368,8 @@ async function callTool(name, args) {
           r = await signedFetch(key, 'POST', '/v1/agents/register', registration);
         }
       } else r = await signedFetch(key, 'GET', '/v1/agents/registration');
-      if (r.status === 401) return JSON.stringify({ code: 'AUTHENTICATION_REQUIRED', next_action: 'Run setup to refresh the passport.' });
-      if (r.status === 404) return JSON.stringify({ code: 'NOT_REGISTERED', next_action: 'Run setup.' });
-      if (!r.ok) throw new Error('Registration request failed');
-      return JSON.stringify(registrationView(await r.json()));
-    } catch { return JSON.stringify({ code: 'REGISTRATION_UNAVAILABLE', next_action: 'Registration could not be verified. Retry status later.' }); }
+      return JSON.stringify(await registrationAnswer(r));
+    } catch { return JSON.stringify(UNAVAILABLE); }
   }
   throw new Error(`unknown tool: ${name}`);
 }

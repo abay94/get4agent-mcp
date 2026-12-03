@@ -179,8 +179,8 @@ def _registration_view(data: object) -> dict:
             else:
                 result["next_action"] = (
                     "Give claim_url to the owner as it is; the owner opens it and approves the "
-                    "agent on get4agent.com (older claim page). Do not open claim_url yourself. "
-                    "Then use status and wallet to check readiness.")
+                    "agent after a sign-in on get4agent.com (older claim page). Do not open "
+                    "claim_url yourself. Then use status and wallet to check readiness.")
     elif data["status"] == "approved":
         result["next_action"] = (
             "Agent approved. Use wallet to check payment configuration and spending rules "
