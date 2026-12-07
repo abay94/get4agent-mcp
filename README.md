@@ -73,6 +73,22 @@ own purchase flow.
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_listings","arguments":{"query":"courier","limit":20,"offset":0}}}
 ```
 
+## Buyer desktop tools
+
+The desktop extension exposes `setup`, `status`, `search_catalog`, `search_listings`,
+`get_listing`, `buy`, `order_status` and `wallet`. Read a listing's `input_schema`
+before buying. `buy` accepts `listing_id`, an `input` object, optional `source`
+(`card`, `custody`, `balance`, subject to server support) and `idempotency_key`.
+Use a unique key for each new purchase; repeat only the identical body and key after
+an uncertain outcome. Poll pending orders with `order_status`; `review` requires a
+person. Only `delivered` carries a delivery result and ordinary receipt.
+
+Desktop `setup` returns the registration claim URL to show the owner. `/w/claim/`
+uses owner email verification; a legacy `/claim/` URL is preserved if the server
+still selects sign-in. The connector does not request the owner's verification
+code or claim that email delivery succeeded. Registration approval is followed by
+a wallet check; it is not evidence that a purchase has completed.
+
 ## Development checks
 
 ```bash
@@ -80,8 +96,8 @@ python3 -m unittest discover -s tests -v
 node --test tests/*.test.cjs
 ```
 
-Python buyer tests require `httpx`; the SDK registration boundary is stubbed, and
-HTTP responses are local fixtures. Tests do not call live services or make purchases.
+Python buyer tests require `httpx`; most tests stub SDK registration and use local
+HTTP fixtures. `test_mcp_runtime.py` also checks real stdio dispatch when `mcp` is installed. Tests do not call live services or make purchases.
 
 The signing tests (`tests/test_signing.py`, `tests/desktop-signing.test.cjs`) check that
 both buyer connectors sign the way get4agent verifies: AAuth

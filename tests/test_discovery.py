@@ -95,7 +95,9 @@ class BuyerTests(unittest.TestCase):
             def tool(self): return lambda fn: fn
         sdk = types.ModuleType('mcp.server.mcpserver')
         sdk.MCPServer = Registration
-        with patch.dict(sys.modules, {'mcp.server.mcpserver': sdk}):
+        errors = types.ModuleType("mcp.server.mcpserver.exceptions")
+        errors.ToolError = type("ToolError", (Exception,), {})
+        with patch.dict(sys.modules, {'mcp.server.mcpserver': sdk, 'mcp.server.mcpserver.exceptions': errors}):
             spec = importlib.util.spec_from_file_location('buyer', ROOT / 'agent.py')
             cls.buyer = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(cls.buyer)

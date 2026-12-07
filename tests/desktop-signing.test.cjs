@@ -39,8 +39,8 @@ function connector({ refuseFirstRegister = false } = {}) {
       if (refuseFirstRegister && registers === 1) return { status: 401, json: { detail: {} } };
       return { status: 201, json: { status: 'pending' } };
     }
-    if (request.url.includes('/v1/call/')) {
-      return { status: 200, json: { result: { delivery: 'CODE' },
+    if (request.url.endsWith('/v1/purchases')) {
+      return { status: 200, json: { status: 'delivered', result: { delivery: 'CODE' },
         receipt: { amount: '100', currency: 'KZT' }, decision_id: 'd1' } };
     }
     return { status: 200, json: { status: 'approved' } };
@@ -100,11 +100,11 @@ test('a request without a body covers exactly the four AAuth components', async 
 test('a request with a body also covers content-digest and content-type', async () => {
   const c = connector();
   try {
-    await c.call('buy', { listing_id: LISTING, game_user_id: 'Айдар-5512' });
+    await c.call('buy', { listing_id: LISTING, input: { text: 'Айдар-5512' }, idempotency_key: 'signature-test' });
     const [request] = signed(c);
     assert.equal(request.method, 'POST');
-    assert.equal(request.url, `https://get4agent.com/v1/call/${LISTING}`);
-    assert.equal(request.body, '{"agent_id":"mcp-buyer","gameUserId":"Айдар-5512"}');
+    assert.equal(request.url, 'https://get4agent.com/v1/purchases');
+    assert.deepEqual(JSON.parse(request.body), { listing_id: LISTING, input: { text: 'Айдар-5512' }, idempotency_key: 'signature-test' });
     const digest = crypto.createHash('sha256').update(Buffer.from(request.body, 'utf8'))
       .digest('base64');
     assert.equal(request.headers['Content-Digest'], `sha-256=:${digest}:`);
@@ -144,7 +144,7 @@ test('nothing of the old Web Bot Auth shape is left', async () => {
 test('the signature binds method, path, token and body', async () => {
   const c = connector();
   try {
-    await c.call('buy', { listing_id: LISTING, game_user_id: '5512' });
+    await c.call('buy', { listing_id: LISTING, input: { text: '5512' } });
     const [request] = signed(c);
     const key = publicKeyOf(c);
     assert.equal(verifyRequest(request, key).ok, true);
@@ -197,7 +197,7 @@ test('buy refuses a listing_id that is not a UUID and sends nothing', async () =
   for (const id of HOSTILE_LISTING_IDS) {
     const c = connector();
     try {
-      const reply = await c.call('buy', { listing_id: id, game_user_id: '5512' });
+      const reply = await c.call('buy', { listing_id: id, input: { text: '5512' } });
       const label = JSON.stringify(id) || String(id);
       assert.equal(reply.result.isError, true, label);
       assert.match(reply.result.content[0].text, /listing_id must be a listing UUID/, label);
@@ -208,15 +208,15 @@ test('buy refuses a listing_id that is not a UUID and sends nothing', async () =
   }
 });
 
-test('buy with a UUID still goes to /v1/call/<uuid> and nowhere else', async () => {
+test('buy with a UUID goes to /v1/purchases with a normalized listing ID', async () => {
   for (const id of [LISTING, LISTING.toUpperCase()]) {
     const c = connector();
     try {
       const reply = await c.call('buy', { listing_id: id });
       assert.equal(reply.result.isError, undefined);
       const [request] = signed(c);
-      assert.equal(request.url, `https://get4agent.com/v1/call/${id}`);
-      assert.equal(new URL(request.url).pathname, `/v1/call/${id}`);
+      assert.equal(request.url, 'https://get4agent.com/v1/purchases');
+      assert.equal(JSON.parse(request.body).listing_id, id.toLowerCase());
       assert.equal(verifyRequest(request, publicKeyOf(c)).ok, true);
     } finally { c.cleanup(); }
   }
@@ -244,7 +244,7 @@ test('a refused passport is replaced and the retry is signed with the new token'
   const c = connector({ refuseFirstRegister: true });
   try {
     const reply = await c.call('setup', { contact_email: 'owner@example.com' });
-    assert.match(reply.result.content[0].text, /^Registered \(status: pending\)/);
+    assert.equal(JSON.parse(reply.result.content[0].text).status, 'pending');
     const [first, second] = signed(c);
     assert.equal(first.headers['Signature-Key'], `sig=jwt;jwt="${TOKEN_1}"`);
     assert.equal(second.headers['Signature-Key'], `sig=jwt;jwt="${TOKEN_2}"`);
