@@ -67,7 +67,7 @@ Catalog search uses `query`. Omit `category` to search all categories; results c
 pages of up to 50 (`limit`, `offset`, `has_more`, `next_offset`). Search needs no
 account, creates no signing key and authorizes no purchase. The hosted catalog tools are
 read-only; the buyer connectors (`agent.py`, the desktop extension in `mcpb/`) have their
-own purchase flow.
+own purchase flow, and remote assistants buy through `/mcp/buy` (below).
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_listings","arguments":{"query":"courier","limit":20,"offset":0}}}
@@ -88,6 +88,29 @@ uses owner email verification; a legacy `/claim/` URL is preserved if the server
 still selects sign-in. The connector does not request the owner's verification
 code or claim that email delivery succeeded. Registration approval is followed by
 a wallet check; it is not evidence that a purchase has completed.
+
+## Remote buyer endpoint: `/mcp/buy`
+
+For chat assistants that add a remote MCP server by its URL (custom connectors), with no
+local process: `https://get4agent.com/mcp/buy`.
+
+- Sign-in is OAuth 2.1: authorization code with PKCE (S256), the client registered
+  dynamically or described by a client ID metadata document. Discovery:
+  [`/.well-known/oauth-protected-resource/mcp/buy`](https://get4agent.com/.well-known/oauth-protected-resource/mcp/buy)
+  and [`/.well-known/oauth-authorization-server`](https://get4agent.com/.well-known/oauth-authorization-server).
+  Without a token every call answers `401` with
+  `WWW-Authenticate: Bearer resource_metadata="…"`.
+- The wallet owner approves the app on a get4agent page with a code sent to their email.
+  The app holds no key: its token belongs to one agent of the owner's wallet. On the
+  wallet's setup page the owner can disconnect the app, or have it ask before every
+  purchase.
+- Purchases follow the same wallet rules as every other buyer: limits, the approval
+  threshold, the owner's stop switch. An app whose return address get4agent does not
+  recognise has every purchase sent to the owner for approval. At most three purchases of
+  one app wait for the owner at a time.
+- Tools: `search_listings`, `get_listing`, `wallet`, `buy`, `order_status`,
+  `send_setup_link`. Approval and setup links go to the owner by email, never to the
+  assistant.
 
 ## Development checks
 
